@@ -1,8 +1,11 @@
+from types import SimpleNamespace
+
 import pytest
 from annetbox.v37 import models as v37_api_models
 from annetbox.v41 import models as v41_api_models
 from annetbox.v42 import models as v42_api_models
 
+from annet.adapters.netbox.common import storage_base
 from annet.adapters.netbox.common.query import NetboxQuery
 from annet.adapters.netbox.common.storage_base import parse_glob
 from annet.adapters.netbox.common.storage_opts import NetboxStorageOpts
@@ -51,3 +54,46 @@ def test_parse_glob():
         parse_glob(True, NetboxQuery(["host:"]))
     with pytest.raises(Exception):
         parse_glob(True, NetboxQuery(["NONONO:param"]))
+
+
+@pytest.fixture
+def storage_with_unnamed_device(monkeypatch):
+    storage = v42_storage.NetboxStorageV42(NetboxStorageOpts(url="http://localhost", token=""))
+    devices = [
+        SimpleNamespace(id=1, name="host.example.com"),
+        SimpleNamespace(id=2, name=None),
+    ]
+    monkeypatch.setattr(storage.netbox, "list_devices", lambda query: devices)
+    monkeypatch.setattr(storage_base, "make_device", lambda cls, device, storage: device)
+    return storage
+
+
+@pytest.mark.parametrize(
+    "glob",
+    [
+        pytest.param("tag:mytag", id="tag"),
+        pytest.param("host", id="hostname"),
+    ],
+)
+def test_unnamed_device_is_not_resolved_by_query(storage_with_unnamed_device, glob):
+    query = NetboxQuery([glob])
+
+    assert storage_with_unnamed_device.resolve_object_ids_by_query(query) == [1]
+    assert storage_with_unnamed_device.resolve_fdnds_by_query(query) == ["host.example.com"]
+
+
+def test_skipped_unnamed_device_is_logged(storage_with_unnamed_device, caplog):
+    storage_with_unnamed_device.resolve_object_ids_by_query(NetboxQuery(["tag:mytag"]))
+
+    assert "Skipping NetBox device with id 2: it has no name" in caplog.messages
+
+
+def test_unnamed_device_is_recorded_by_id_only():
+    storage = v42_storage.NetboxStorageV42(NetboxStorageOpts(url="http://localhost", token=""))
+    device = SimpleNamespace(id=2, name=None)
+
+    storage._record_device(device)
+
+    assert storage.get_device(2) is device
+    assert not storage._name_devices
+    assert not storage._short_name_devices

@@ -87,6 +87,8 @@ class BaseNetboxStorage(
         )
         self._all_fqdns: Optional[list[str]] = None
         self._id_devices: dict[int, NetboxDeviceT] = {}
+        # device name is an optional field so some devices
+        # might not be in _name_devices and _short_name_devices
         self._name_devices: dict[str, NetboxDeviceT] = {}
         self._short_name_devices: dict[str, NetboxDeviceT] = {}
 
@@ -120,7 +122,7 @@ class BaseNetboxStorage(
         return [d.id for d in self._load_devices(query)]
 
     def resolve_fdnds_by_query(self, query: NetboxQuery) -> list[str]:
-        return [d.name for d in self._load_devices(query)]
+        return [d.name for d in self._load_devices(query) if d.name is not None]
 
     def resolve_all_fdnds(self) -> list[str]:
         if self._all_fqdns is None:
@@ -162,19 +164,24 @@ class BaseNetboxStorage(
         if not query.globs:
             return []
         query_groups = parse_glob(self.exact_host_filter, query)
-        devices = [
-            make_device(self.device_cls, device, self)
-            for device in self.netbox.list_devices(query_groups)
-            if _match_query(self.exact_host_filter, query, device)
-        ]
+        devices = []
+        for device in self.netbox.list_devices(query_groups):
+            if not _match_query(self.exact_host_filter, query, device):
+                continue
+            if device.name is None:
+                # annet addresses devices by name, there is no fqdn or hostname without it
+                logger.warning("Skipping NetBox device with id %s: it has no name", device.id)
+                continue
+            devices.append(make_device(self.device_cls, device, self))
         return devices
 
     def _record_device(self, device: NetboxDeviceT) -> None:
         self._id_devices[device.id] = device
-        self._short_name_devices[device.name] = device
-        if not self.exact_host_filter:
-            short_name = device.name.split(".")[0]
-            self._short_name_devices[short_name] = device
+        if device.name:
+            self._short_name_devices[device.name] = device
+            if not self.exact_host_filter:
+                short_name = device.name.split(".")[0]
+                self._short_name_devices[short_name] = device
 
     def get_device(
         self,
@@ -228,6 +235,9 @@ def _match_query(exact_host_filter: bool, query: NetboxQuery, device_data: Netbo
     hostnames = [subquery.strip() for subquery in query.globs if FIELD_VALUE_SEPARATOR not in subquery]
     if not hostnames:
         return True  # no hostnames to check
+
+    if device_data.name is None:
+        return False  # device does not have a name
 
     short_name = device_data.name.split(".")[0]
     for hostname in hostnames:
